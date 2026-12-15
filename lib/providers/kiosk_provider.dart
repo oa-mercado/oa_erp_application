@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:media_kit/media_kit.dart';
 import '../core/config/env_config.dart';
 import '../core/constants/api_constants.dart';
 import '../core/hardware/rfid_listener.dart';
@@ -8,6 +9,7 @@ import '../models/gate_model.dart';
 import '../models/kiosk_state.dart';
 import '../models/scan_record_model.dart';
 import '../models/scan_response_model.dart';
+import '../models/tapping_ad_model.dart';
 import '../services/api_service.dart';
 import '../services/local_db_service.dart';
 import '../services/update_service.dart';
@@ -162,6 +164,57 @@ final assetSyncProgressProvider =
   AssetSyncProgressNotifier.new,
 );
 
+/// Holds idle/tapping advertisement slides loaded from SQLite cache and refreshed from `/setups/get_ads`.
+class TappingAdsNotifier extends Notifier<List<TappingAdModel>> {
+  @override
+  List<TappingAdModel> build() {
+    final localDb = ref.watch(localDbServiceProvider);
+    return localDb.getCachedTappingAds();
+  }
+
+  void setAds(List<TappingAdModel> ads) => state = ads;
+}
+
+final tappingAdsProvider =
+    NotifierProvider<TappingAdsNotifier, List<TappingAdModel>>(
+  TappingAdsNotifier.new,
+);
+
+/// Manages persistent kiosk sound volume (0.0 = muted, 100.0 = max) for both tap SFX and video ads.
+class SoundVolumeNotifier extends Notifier<double> {
+  double _lastNonZeroVolume = 100.0;
+
+  @override
+  double build() {
+    final localDb = ref.watch(localDbServiceProvider);
+    final saved = localDb.getSoundVolume();
+    if (saved > 0) _lastNonZeroVolume = saved;
+    return saved;
+  }
+
+  void setVolume(double volume) {
+    final clamped = volume.clamp(0.0, 100.0);
+    if (clamped > 0) {
+      _lastNonZeroVolume = clamped;
+    }
+    state = clamped;
+    ref.read(localDbServiceProvider).saveSoundVolume(clamped);
+  }
+
+  void toggleMute() {
+    if (state > 0) {
+      _lastNonZeroVolume = state;
+      setVolume(0.0);
+    } else {
+      setVolume(_lastNonZeroVolume > 0 ? _lastNonZeroVolume : 100.0);
+    }
+  }
+}
+
+final soundVolumeProvider = NotifierProvider<SoundVolumeNotifier, double>(
+  SoundVolumeNotifier.new,
+);
+
 /// Main Kiosk Notifier managing local DB instant lookup, card stacking, push-left transitions, and per-card 4s timers
 class KioskNotifier extends Notifier<KioskState> {
   late ApiService _apiService;
@@ -171,6 +224,7 @@ class KioskNotifier extends Notifier<KioskState> {
   Timer? _heartbeatTimer;
   Timer? _assetFinishedTimer;
   final Map<String, Timer> _cardDismissTimers = {};
+  Player? _sfxPlayer;
 
   String? _lastScannedCode;
   DateTime? _lastScannedTime;
@@ -215,6 +269,8 @@ class KioskNotifier extends Notifier<KioskState> {
       unawaited(syncGatesFromServer());
       // Sync all K-12, College, and Employee profiles into SQLite Local DB on startup
       await syncRosterFromServer();
+      // Sync idle/tapping ads (from /setups/get_ads) for schools that configure Reader Ads
+      unawaited(syncTappingAdsFromServer());
       // Eagerly pre-download photos in background after offline taps and roster are done
       unawaited(syncAllPendingAssets());
     });
@@ -228,6 +284,7 @@ class KioskNotifier extends Notifier<KioskState> {
       _cardDismissTimers.clear();
       _heartbeatTimer?.cancel();
       _assetFinishedTimer?.cancel();
+      _sfxPlayer?.dispose();
       _listener?.stop();
     });
 
@@ -338,6 +395,55 @@ class KioskNotifier extends Notifier<KioskState> {
 
   /// Fetches all gates from the server and caches them in SQLite `gates_cache`
   /// so the operator can still select/change gates while offline.
+  /// Fetches idle/tapping ads from `/setups/get_ads`, publishes them immediately (preserving any
+  /// already-cached local files), and downloads missing image/video files in the background for offline use.
+  Future<void> syncTappingAdsFromServer() async {
+    try {
+      final fetched = await _apiService.fetchTappingAds();
+      if (fetched.isEmpty) {
+        return;
+      }
+
+      final existingByUrl = <String, String>{
+        for (final ad in _localDb.getCachedTappingAds())
+          if (ad.hasValidLocalFile) ad.content: ad.localFilePath!,
+      };
+
+      // Publish immediately so video/image slides are ready right away while downloads run in background
+      final initialResolved = fetched
+          .map((ad) => ad.copyWith(localFilePath: existingByUrl[ad.content]))
+          .toList();
+      _localDb.saveCachedTappingAds(initialResolved);
+      ref.read(tappingAdsProvider.notifier).setAds(initialResolved);
+      // ignore: avoid_print
+      print('[Kiosk Ads] Synced ${initialResolved.length} tapping ad(s) from server.');
+
+      // Download any uncached image/video media files for offline playback
+      final updated = List<TappingAdModel>.from(initialResolved);
+      bool changed = false;
+      for (int i = 0; i < updated.length; i++) {
+        final ad = updated[i];
+        if (!ad.hasValidLocalFile && (ad.isImage || ad.isVideo)) {
+          final localPath = await _localDb.downloadAndCacheAdMedia(ad);
+          if (localPath != null) {
+            updated[i] = ad.copyWith(localFilePath: localPath);
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) {
+        _localDb.saveCachedTappingAds(updated);
+        ref.read(tappingAdsProvider.notifier).setAds(updated);
+        // ignore: avoid_print
+        print('[Kiosk Ads] Cached ad media locally for offline playback.');
+      }
+    } catch (e) {
+      // ignore: avoid_print
+      print('[Kiosk Ads] Error syncing tapping ads: $e');
+    }
+  }
+
   Future<void> syncGatesFromServer() async {
     try {
       await _apiService.ensureSessionAndFetchLogo();
@@ -558,6 +664,26 @@ class KioskNotifier extends Notifier<KioskState> {
     }
   }
 
+  /// Plays a tap sound effect (beep, birthday, or access denied) at the current `soundVolumeProvider` level.
+  /// Muted automatically when volume is 0.
+  void playTapSound({bool isError = false, bool isBirthday = false}) {
+    final volume = ref.read(soundVolumeProvider);
+    if (volume <= 0) return;
+
+    try {
+      _sfxPlayer ??= Player();
+      final assetUri = isError
+          ? 'asset:///assets/audio/access_denied.mp3'
+          : (isBirthday
+              ? 'asset:///assets/audio/happybirthday.mp3'
+              : 'asset:///assets/audio/Barcode-scanner-beep-sound.mp3');
+      unawaited(_sfxPlayer!.setVolume(volume));
+      unawaited(_sfxPlayer!.open(Media(assetUri), play: true));
+    } catch (e) {
+      debugPrint('[Kiosk SFX] Error playing sound: $e');
+    }
+  }
+
   void _addCard(ActiveKioskCard newCard) {
     final current = List<ActiveKioskCard>.from(state.activeCards);
     // Keep at most 3 cards on screen (2 previous minimized on left + 1 active on right)
@@ -568,6 +694,12 @@ class KioskNotifier extends Notifier<KioskState> {
     }
     current.add(newCard);
     state = state.copyWith(activeCards: current);
+
+    if (newCard.type == KioskCardType.success || newCard.type == KioskCardType.offlineSaved) {
+      playTapSound(isBirthday: (newCard.studentInfo?.birthday ?? 0) == 1);
+    } else if (newCard.type == KioskCardType.error || newCard.type == KioskCardType.cooldown) {
+      playTapSound(isError: true);
+    }
   }
 
   void _updateCard(
@@ -577,8 +709,10 @@ class KioskNotifier extends Notifier<KioskState> {
     String? errorMessage,
     int? queuedCount,
   }) {
+    KioskCardType? previousType;
     final updated = state.activeCards.map((c) {
       if (c.id == cardId) {
+        previousType = c.type;
         return c.copyWith(
           type: type,
           studentInfo: studentInfo,
@@ -589,6 +723,15 @@ class KioskNotifier extends Notifier<KioskState> {
       return c;
     }).toList();
     state = state.copyWith(activeCards: updated);
+
+    if (previousType == KioskCardType.processing &&
+        (type == KioskCardType.success || type == KioskCardType.offlineSaved)) {
+      playTapSound(isBirthday: (studentInfo?.birthday ?? 0) == 1);
+    } else if (previousType != null &&
+        previousType != KioskCardType.error &&
+        type == KioskCardType.error) {
+      playTapSound(isError: true);
+    }
   }
 
   void _scheduleCardDismiss(String cardId, Duration duration) {

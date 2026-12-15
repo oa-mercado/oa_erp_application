@@ -3,12 +3,15 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
 import 'package:window_manager/window_manager.dart';
 import '../core/config/env_config.dart';
 import '../core/constants/api_constants.dart';
 import '../models/gate_model.dart';
 import '../models/kiosk_state.dart';
 import '../models/scan_response_model.dart';
+import '../models/tapping_ad_model.dart';
 import '../providers/kiosk_provider.dart';
 import '../services/update_service.dart';
 import 'activity_logs_dialog.dart';
@@ -40,6 +43,165 @@ class _ScannerViewState extends ConsumerState<ScannerView> with WindowListener {
   double _downloadProgress = 0.0;
   String? _updateError;
   bool _isUpdateCompleted = false;
+
+  // Idle / Tapping Ads state (matching RfidReaderLink.vue on rfid_adjustment)
+  bool _showAds = false;
+  int _currentAdIndex = 0;
+  Timer? _adsInactivityTimer;
+  Timer? _adsSlideTimer;
+  bool _isDialogOpen = false;
+  bool _showVolumeSlider = false;
+  Player? _adVideoPlayer;
+  VideoController? _adVideoController;
+  StreamSubscription<bool>? _adVideoCompletedSub;
+
+  List<TappingAdModel> _getPlayableAds() {
+    final allAds = ref.read(tappingAdsProvider);
+    final playable = allAds
+        .where((ad) => (ad.isImage || ad.isVideo) && ad.content.isNotEmpty)
+        .toList()
+      ..sort((a, b) => a.sequence.compareTo(b.sequence));
+    return playable;
+  }
+
+  void _ensureAdVideoPlayer() {
+    if (_adVideoPlayer != null) return;
+    final player = Player();
+    _adVideoPlayer = player;
+    // Use default hardware-accelerated GPU rendering (avoids software swscale diagonal green-line artifacts).
+    _adVideoController = VideoController(player);
+    _adVideoCompletedSub = player.stream.completed.listen((completed) {
+      if (completed && mounted && _showAds) {
+        _nextAdSlide();
+      }
+    });
+    player.stream.error.listen((err) {
+      // ignore: avoid_print
+      print('[Kiosk Ads Video Error] $err');
+    });
+  }
+
+  void _stopAdVideo() {
+    if (_adVideoPlayer != null) {
+      unawaited(_adVideoPlayer!.pause());
+    }
+  }
+
+  void _resetAdsInactivityTimer({Duration delay = const Duration(seconds: 15)}) {
+    _adsInactivityTimer?.cancel();
+    _adsSlideTimer?.cancel();
+    _stopAdVideo();
+
+    if (_showAds && mounted) {
+      setState(() => _showAds = false);
+    }
+
+    if (_isDialogOpen) return;
+
+    _adsInactivityTimer = Timer(delay, () {
+      if (!mounted || _isDialogOpen) return;
+      final kioskState = ref.read(kioskScanProvider);
+      final remoteStatus = ref.read(remoteStatusProvider);
+      if (kioskState.activeCards.isNotEmpty || remoteStatus.isLocked) {
+        return;
+      }
+      final slides = _getPlayableAds();
+      if (slides.isEmpty) return;
+
+      setState(() {
+        if (_currentAdIndex >= slides.length) {
+          _currentAdIndex = 0;
+        }
+        _showAds = true;
+      });
+      _startAdSlideTimer();
+    });
+  }
+
+  void _startAdSlideTimer() {
+    _adsSlideTimer?.cancel();
+    final slides = _getPlayableAds();
+    if (slides.isEmpty || !_showAds || !mounted) return;
+
+    final safeIdx = _currentAdIndex % slides.length;
+    final slide = slides[safeIdx];
+
+    if (slide.isVideo) {
+      _ensureAdVideoPlayer();
+      final source = slide.hasValidLocalFile
+          ? File(slide.localFilePath!).absolute.path
+          : slide.content;
+      // ignore: avoid_print
+      print('[Kiosk Ads Video] Opening: $source');
+      unawaited(_adVideoPlayer!.setVolume(ref.read(soundVolumeProvider)));
+      unawaited(_adVideoPlayer!.open(Media(source), play: true));
+      return;
+    }
+
+    _stopAdVideo();
+    final durationSec = slide.duration > 0 ? slide.duration : 5;
+    _adsSlideTimer = Timer(Duration(seconds: durationSec), _nextAdSlide);
+  }
+
+  void _nextAdSlide() {
+    if (!mounted || !_showAds) return;
+    final slides = _getPlayableAds();
+    if (slides.isEmpty) {
+      _stopAdVideo();
+      setState(() => _showAds = false);
+      return;
+    }
+
+    final isLast = _currentAdIndex >= slides.length - 1;
+    if (isLast) {
+      _stopAdVideo();
+      setState(() {
+        _showAds = false;
+        _currentAdIndex = 0;
+      });
+      _resetAdsInactivityTimer(delay: const Duration(seconds: 1));
+      return;
+    }
+
+    setState(() {
+      _currentAdIndex++;
+    });
+    _startAdSlideTimer();
+  }
+
+  Widget _buildAdSlideWidget(TappingAdModel ad) {
+    final key = ValueKey<String>('ad_${ad.id}_${ad.sequence}_${ad.content}');
+    if (ad.isVideo) {
+      _ensureAdVideoPlayer();
+      return SizedBox.expand(
+        key: key,
+        child: Video(
+          controller: _adVideoController!,
+          controls: NoVideoControls,
+          fit: BoxFit.contain,
+          fill: Colors.black,
+        ),
+      );
+    }
+    if (ad.hasValidLocalFile) {
+      return SizedBox.expand(
+        key: key,
+        child: Image.file(
+          File(ad.localFilePath!),
+          fit: BoxFit.contain,
+          errorBuilder: (_, _, _) => const SizedBox.shrink(),
+        ),
+      );
+    }
+    return SizedBox.expand(
+      key: key,
+      child: Image.network(
+        ad.content,
+        fit: BoxFit.contain,
+        errorBuilder: (_, _, _) => const SizedBox.shrink(),
+      ),
+    );
+  }
 
   Future<void> _startAppUpdate(String downloadUrl) async {
     if (_isDownloadingUpdate || _isUpdateCompleted) return;
@@ -196,11 +358,16 @@ class _ScannerViewState extends ConsumerState<ScannerView> with WindowListener {
         }
       }
       _focusNode.requestFocus();
+      _resetAdsInactivityTimer();
     });
   }
 
   @override
   void dispose() {
+    _adsInactivityTimer?.cancel();
+    _adsSlideTimer?.cancel();
+    _adVideoCompletedSub?.cancel();
+    _adVideoPlayer?.dispose();
     windowManager.removeListener(this);
     _focusNode.dispose();
     super.dispose();
@@ -237,6 +404,14 @@ class _ScannerViewState extends ConsumerState<ScannerView> with WindowListener {
   }
 
   Future<T?> _showKioskDialog<T>(WidgetBuilder builder, {bool barrierDismissible = true}) async {
+    _isDialogOpen = true;
+    _adsInactivityTimer?.cancel();
+    _adsSlideTimer?.cancel();
+    _stopAdVideo();
+    if (_showAds && mounted) {
+      setState(() => _showAds = false);
+    }
+
     try {
       final listener = ref.read(kioskProvider.notifier).listener;
       listener.isPaused = true;
@@ -250,6 +425,7 @@ class _ScannerViewState extends ConsumerState<ScannerView> with WindowListener {
         builder: builder,
       );
     } finally {
+      _isDialogOpen = false;
       try {
         final listener = ref.read(kioskProvider.notifier).listener;
         listener.isPaused = false;
@@ -257,6 +433,7 @@ class _ScannerViewState extends ConsumerState<ScannerView> with WindowListener {
       } catch (_) {}
       if (mounted) {
         _focusNode.requestFocus();
+        _resetAdsInactivityTimer();
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) {
             _focusNode.requestFocus();
@@ -325,6 +502,7 @@ class _ScannerViewState extends ConsumerState<ScannerView> with WindowListener {
     try {
       await notifier.syncOfflineQueue(force: true);
       await notifier.syncRosterFromServer();
+      await notifier.syncTappingAdsFromServer();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -519,6 +697,33 @@ class _ScannerViewState extends ConsumerState<ScannerView> with WindowListener {
     final kioskState = ref.watch(kioskScanProvider);
     final remoteStatus = ref.watch(remoteStatusProvider);
     final softLockDismissed = ref.watch(softLockDismissedProvider);
+    final tappingAds = ref.watch(tappingAdsProvider);
+    final soundVolume = ref.watch(soundVolumeProvider);
+
+    // Sync volume changes live to any currently playing video ad
+    ref.listen<double>(soundVolumeProvider, (_, next) {
+      if (_adVideoPlayer != null) {
+        unawaited(_adVideoPlayer!.setVolume(next));
+      }
+    });
+
+    // Immediately hide idle ads on any RFID tap activity and restart the 15s inactivity timer
+    ref.listen<KioskState>(kioskScanProvider, (previous, next) {
+      if (next.activeCards.isNotEmpty || (previous?.activeCards.length ?? 0) != next.activeCards.length) {
+        _resetAdsInactivityTimer();
+      }
+    });
+    // Start idle timer once tapping ads finish loading from server
+    ref.listen<List<TappingAdModel>>(tappingAdsProvider, (previous, next) {
+      if (next.isNotEmpty && !_showAds && ref.read(kioskScanProvider).activeCards.isEmpty) {
+        _resetAdsInactivityTimer();
+      }
+    });
+
+    final playableAds = tappingAds
+        .where((a) => (a.isImage || a.isVideo) && a.content.isNotEmpty)
+        .toList()
+      ..sort((a, b) => a.sequence.compareTo(b.sequence));
 
     // If soft-lock is active and user dismissed the blocker, operate in offline mode
     final isOperatingSoftLockOffline = remoteStatus.isSoftLock && softLockDismissed;
@@ -791,6 +996,49 @@ class _ScannerViewState extends ConsumerState<ScannerView> with WindowListener {
                     ),
                     const SizedBox(width: 8),
 
+                    // Sound / Volume Slider Button
+                    Tooltip(
+                      message: soundVolume <= 0
+                          ? 'Sound Muted (Click to adjust)'
+                          : 'Sound Volume: ${soundVolume.round()}%',
+                      child: Material(
+                        color: _showVolumeSlider ? Colors.white24 : Colors.black26,
+                        borderRadius: BorderRadius.circular(4),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(4),
+                          onTap: () {
+                            setState(() => _showVolumeSlider = !_showVolumeSlider);
+                            _focusNode.requestFocus();
+                          },
+                          child: Container(
+                            width: 32,
+                            height: 32,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                color: soundVolume <= 0
+                                    ? const Color(0xFFF87171)
+                                    : Colors.white24,
+                              ),
+                            ),
+                            child: Icon(
+                              soundVolume <= 0
+                                  ? Icons.volume_off
+                                  : (soundVolume < 50
+                                      ? Icons.volume_down
+                                      : Icons.volume_up),
+                              size: 18,
+                              color: soundVolume <= 0
+                                  ? const Color(0xFFF87171)
+                                  : Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+
                     // Live Kiosk Clock & Date (Clickable to adjust Date & Time)
                     KioskClockPill(onTap: _showDateTimeSettingsDialog),
 
@@ -871,7 +1119,134 @@ class _ScannerViewState extends ConsumerState<ScannerView> with WindowListener {
                 ),
               ),
 
+              // IDLE TAPPING ADS OVERLAY (shown after 15s inactivity when no scan cards are active)
+              if (_showAds &&
+                  playableAds.isNotEmpty &&
+                  kioskState.activeCards.isEmpty &&
+                  !showMaintenanceBlocker &&
+                  !(isUpdateAvailable && !_isUpdateCompleted))
+                Positioned(
+                  top: 64,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _resetAdsInactivityTimer,
+                    child: Container(
+                      color: Colors.black.withValues(alpha: 0.85),
+                      alignment: Alignment.center,
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 500),
+                        switchInCurve: Curves.easeIn,
+                        switchOutCurve: Curves.easeOut,
+                        child: _buildAdSlideWidget(
+                          playableAds[_currentAdIndex % playableAds.length],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
               // FULL-SCREEN FORCE UPDATE BLOCKER & DOWNLOAD PROGRESS
+              if (_showVolumeSlider)
+                Positioned(
+                  top: 56,
+                  left: 14,
+                  child: Material(
+                    elevation: 10,
+                    borderRadius: BorderRadius.circular(10),
+                    color: const Color(0xFF1E293B),
+                    child: Container(
+                      width: 280,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: Colors.white24),
+                      ),
+                      child: Row(
+                        children: [
+                          Tooltip(
+                            message: soundVolume <= 0 ? 'Unmute' : 'Mute',
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(6),
+                              onTap: () {
+                                ref.read(soundVolumeProvider.notifier).toggleMute();
+                                _focusNode.requestFocus();
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.all(4),
+                                child: Icon(
+                                  soundVolume <= 0
+                                      ? Icons.volume_off
+                                      : (soundVolume < 50
+                                          ? Icons.volume_down
+                                          : Icons.volume_up),
+                                  size: 20,
+                                  color: soundVolume <= 0
+                                      ? const Color(0xFFF87171)
+                                      : Colors.white,
+                                ),
+                              ),
+                            ),
+                          ),
+                          Expanded(
+                            child: SliderTheme(
+                              data: SliderTheme.of(context).copyWith(
+                                activeTrackColor: const Color(0xFF38BDF8),
+                                inactiveTrackColor: Colors.white24,
+                                thumbColor: Colors.white,
+                                overlayColor: const Color(0x3338BDF8),
+                                trackHeight: 4,
+                                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+                              ),
+                              child: Slider(
+                                value: soundVolume,
+                                min: 0,
+                                max: 100,
+                                divisions: 20,
+                                onChanged: (val) {
+                                  ref.read(soundVolumeProvider.notifier).setVolume(val);
+                                },
+                                onChangeEnd: (val) {
+                                  if (val > 0) {
+                                    ref.read(kioskProvider.notifier).playTapSound();
+                                  }
+                                  _focusNode.requestFocus();
+                                },
+                              ),
+                            ),
+                          ),
+                          SizedBox(
+                            width: 38,
+                            child: Text(
+                              '${soundVolume.round()}%',
+                              textAlign: TextAlign.right,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: () {
+                              setState(() => _showVolumeSlider = false);
+                              _focusNode.requestFocus();
+                            },
+                            child: const Padding(
+                              padding: EdgeInsets.all(4),
+                              child: Icon(Icons.close, size: 16, color: Colors.white70),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+
               if (isUpdateAvailable && !_isUpdateCompleted)
                 Container(
                   color: const Color(0xEB000000), // ~92% dark backdrop

@@ -31,4 +31,7 @@ class ApiConstants {
 
   /// Endpoint for fetching accurate server wall-clock time (`YYYY-MM-DD HH:mm:ss`)
   static const String serverTimeEndpoint = '/server-time';
+
+  /// Endpoint for fetching idle/tapping advertisements (`StudentScannerController@get_ads`)
+  static const String tappingAdsEndpoint = '/setups/get_ads';
 }

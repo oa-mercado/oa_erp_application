@@ -9,6 +9,7 @@ import '../core/config/env_config.dart';
 import '../models/gate_model.dart';
 import '../models/scan_record_model.dart';
 import '../models/scan_response_model.dart';
+import '../models/tapping_ad_model.dart';
 
 /// Represents a cached student/employee profile stored in the Local SQLite DB (`students_cache` table)
 class CachedStudentProfile {
@@ -1673,6 +1674,140 @@ class LocalDbService {
         unsyncedTotal: 0,
         totalStored: 0,
       );
+    }
+  }
+
+  // ===========================================================================
+  // TAPPING ADS CACHE (Offline Idle Slideshow)
+  // ===========================================================================
+
+  /// Persists tapping ads metadata in SQLite `app_settings` (`tapping_ads_cache`).
+  void saveCachedTappingAds(List<TappingAdModel> ads) {
+    try {
+      final encoded = jsonEncode(ads.map((a) => a.toJson()).toList());
+      _database.execute(
+        '''
+        INSERT INTO app_settings (setting_key, setting_value)
+        VALUES ('tapping_ads_cache', ?)
+        ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value;
+        ''',
+        [encoded],
+      );
+    } catch (e) {
+      debugPrint('[LocalDbService] Error saving tapping ads cache: $e');
+    }
+  }
+
+  /// Loads cached tapping ads from SQLite `app_settings` (sorted by `sequence` ASC).
+  List<TappingAdModel> getCachedTappingAds() {
+    try {
+      final ResultSet rows = _database.select(
+        "SELECT setting_value FROM app_settings WHERE setting_key = 'tapping_ads_cache' LIMIT 1;",
+      );
+      if (rows.isEmpty) return [];
+      final raw = rows.first['setting_value']?.toString() ?? '';
+      if (raw.isEmpty) return [];
+      final dynamic decoded = jsonDecode(raw);
+      if (decoded is! List) return [];
+      return decoded
+          .whereType<Map>()
+          .map((m) => TappingAdModel.fromJson(Map<String, dynamic>.from(m)))
+          .where((a) => a.content.isNotEmpty)
+          .toList()
+        ..sort((a, b) => a.sequence.compareTo(b.sequence));
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Downloads an image or video ad to `local_db/<branch>/ads/` so idle ads play cleanly offline.
+  /// Streams large video files to a `.part` file and renames atomically to avoid memory spikes or corrupt files.
+  Future<String?> downloadAndCacheAdMedia(TappingAdModel ad) async {
+    if ((!ad.isImage && !ad.isVideo) || ad.content.isEmpty) return null;
+    try {
+      final adsDir = Directory(p.join(_dataDirPath, 'ads'));
+      if (!adsDir.existsSync()) {
+        adsDir.createSync(recursive: true);
+      }
+      final uri = Uri.tryParse(ad.content);
+      if (uri == null) return null;
+
+      final pathPart = uri.path.toLowerCase();
+      String ext = p.extension(pathPart);
+      if (ext.isEmpty || ext.length > 6) {
+        ext = ad.isVideo ? '.mp4' : '.jpg';
+      }
+      final hash = ad.content.hashCode.toUnsigned(32).toRadixString(16);
+      final filePath = p.join(adsDir.path, 'ad_${ad.id}_$hash$ext');
+      final file = File(filePath);
+      if (file.existsSync() && file.lengthSync() > 0) {
+        return file.path;
+      }
+
+      if (ad.isVideo) {
+        final req = http.Request('GET', uri);
+        final streamed = await _imageHttpClient.send(req).timeout(const Duration(seconds: 30));
+        if (streamed.statusCode != 200) {
+          return null;
+        }
+        final tempFile = File('$filePath.part');
+        final sink = tempFile.openWrite();
+        try {
+          await streamed.stream.pipe(sink).timeout(const Duration(seconds: 180));
+        } finally {
+          await sink.close();
+        }
+        if (tempFile.existsSync() && tempFile.lengthSync() > 0) {
+          await tempFile.rename(filePath);
+          return file.path;
+        }
+        if (tempFile.existsSync()) {
+          await tempFile.delete();
+        }
+        return null;
+      }
+
+      final response = await _imageHttpClient.get(uri).timeout(const Duration(seconds: 15));
+      if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
+        await file.writeAsBytes(response.bodyBytes);
+        return file.path;
+      }
+    } catch (e) {
+      debugPrint('[LocalDbService] Error caching ad media (${ad.id}): $e');
+    }
+    return null;
+  }
+
+  /// Loads persisted kiosk sound volume (`0.0` to `100.0`, default `100.0`).
+  double getSoundVolume() {
+    try {
+      final ResultSet rows = _database.select(
+        "SELECT setting_value FROM app_settings WHERE setting_key = 'kiosk_sound_volume' LIMIT 1;",
+      );
+      if (rows.isNotEmpty) {
+        final parsed = double.tryParse(rows.first['setting_value']?.toString() ?? '');
+        if (parsed != null) {
+          return parsed.clamp(0.0, 100.0);
+        }
+      }
+    } catch (_) {}
+    return 100.0;
+  }
+
+  /// Persists kiosk sound volume (`0.0` to `100.0`) in SQLite `app_settings`.
+  void saveSoundVolume(double volume) {
+    try {
+      final clamped = volume.clamp(0.0, 100.0);
+      _database.execute(
+        '''
+        INSERT INTO app_settings (setting_key, setting_value)
+        VALUES ('kiosk_sound_volume', ?)
+        ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value;
+        ''',
+        [clamped.toStringAsFixed(1)],
+      );
+    } catch (e) {
+      debugPrint('[LocalDbService] Error saving sound volume: $e');
     }
   }
 

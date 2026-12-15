@@ -10,6 +10,7 @@ import '../models/branch_model.dart';
 import '../models/gate_model.dart';
 import '../models/scan_record_model.dart';
 import '../models/scan_response_model.dart';
+import '../models/tapping_ad_model.dart';
 import 'local_db_service.dart';
 
 /// Process-wide Singleton State Manager that coordinates all RFID tap HTTP POSTs,
@@ -705,6 +706,45 @@ class ApiService {
           : 'null response';
       // ignore: avoid_print
       print('[ApiService] fetchKioskRoster failed ($code): $preview');
+    }
+    return [];
+  }
+
+  /// Fetches idle/tapping advertisements from `POST /setups/get_ads` (`StudentScannerController@get_ads`).
+  /// Returns an empty list gracefully if the school backend does not support tapping ads.
+  Future<List<TappingAdModel>> fetchTappingAds() async {
+    try {
+      final response = await _postWithFallback(
+        ApiConstants.tappingAdsEndpoint,
+        body: const <String, String>{},
+        contentType: 'application/x-www-form-urlencoded',
+        timeout: const Duration(seconds: 15),
+        requiresCsrf: true,
+      );
+      if (response != null && response.statusCode == 200) {
+        final dynamic decoded = jsonDecode(response.body);
+        final List<dynamic> rawList;
+        if (decoded is List) {
+          rawList = decoded;
+        } else if (decoded is Map && decoded['data'] is List) {
+          rawList = decoded['data'] as List<dynamic>;
+        } else if (decoded is Map && decoded['datas'] is List) {
+          rawList = decoded['datas'] as List<dynamic>;
+        } else {
+          return [];
+        }
+
+        final ads = rawList
+            .whereType<Map>()
+            .map((item) => TappingAdModel.fromJson(Map<String, dynamic>.from(item)))
+            .where((ad) => ad.content.isNotEmpty)
+            .toList()
+          ..sort((a, b) => a.sequence.compareTo(b.sequence));
+        return ads;
+      }
+    } catch (e) {
+      // ignore: avoid_print
+      print('[ApiService] fetchTappingAds error: $e');
     }
     return [];
   }

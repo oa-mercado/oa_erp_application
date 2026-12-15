@@ -2,7 +2,7 @@ name: oa_erp_application
 description: "OrangeApps ERP RFID Kiosk Application"
 publish_to: 'none'
 
-version: 1.0.4+1
+version: 1.0.5+1
 
 environment:
   sdk: ^3.13.5
@@ -21,6 +21,9 @@ dependencies:
   sqlite3_flutter_libs: ^0.6.0+eol
   path: ^1.9.1
   path_provider: ^2.1.6
+  media_kit: ^1.2.6
+  media_kit_video: ^2.0.1
+  media_kit_libs_windows_video: ^1.0.11
 
 dev_dependencies:
   flutter_test:
@@ -40,4 +43,5 @@ flutter:
   assets:
     - assets/
     - assets/images/
+    - assets/audio/
     - .env
